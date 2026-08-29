@@ -4118,6 +4118,33 @@ class Scheduler:
                 observed_max / 1024**3,
                 ane_reservation / 1024**3,
             )
+            # [DEBUG-guard] root-cause probe: which term feeds `current`?
+            # mx.get_active_memory() counts logical MLX allocations (incl.
+            # mmap-lazy weights); ri_phys_footprint is the kernel's true
+            # pressure ledger. Fires only on rejection, so normal operation
+            # is unaffected.
+            logger.warning(
+                "[DEBUG-guard] split: mlx_active=%.2fGB phys=%.2fGB "
+                "current=%.2fGB (max of the two, phys minus hot-cache)",
+                max(0, int(mx.get_active_memory())) / 1024**3,
+                get_phys_footprint() / 1024**3,
+                current / 1024**3,
+            )
+            try:
+                _cache_mem = float(mx.get_cache_memory()) / 1024**3
+            except Exception:
+                _cache_mem = -1.0
+            _snap_pending = -1.0
+            _store = getattr(self, "_boundary_snapshot_store", None)
+            if _store is not None:
+                try:
+                    _snap_pending = float(getattr(_store, "_pending_bytes", 0)) / 1024**3
+                except Exception:
+                    pass
+            logger.warning(
+                "[DEBUG-guard] churn: mlx_cache=%.2fGB snapshot_pending=%.2fGB",
+                _cache_mem, _snap_pending,
+            )
             binding_str, advice = describe_ceiling_binding(
                 static=self._memory_static_ceiling_bytes,
                 # See _preflight_safety_rejection: the abort limit this cap
@@ -9713,6 +9740,42 @@ class Scheduler:
             current=current_usage_bytes,
             fmt=format_bytes,
             tail="reduce context length",
+        )
+        # [DEBUG-guard] root-cause probe (preflight site): which term feeds
+        # `current`? mx.get_active_memory() counts logical MLX allocations
+        # (incl. mmap-lazy PLE); ri_phys_footprint is the kernel's true
+        # pressure ledger. Fires only on rejection.
+        logger.warning(
+            "[DEBUG-guard] split: mlx_active=%.2fGB phys=%.2fGB "
+            "current=%.2fGB (max of the two, phys minus hot-cache)",
+            max(0, int(mx.get_active_memory())) / 1024**3,
+            get_phys_footprint() / 1024**3,
+            current_usage_bytes / 1024**3,
+        )
+        try:
+            _cache_mem = float(mx.get_cache_memory()) / 1024**3
+        except Exception:
+            _cache_mem = -1.0
+        _snap_pending = -1.0
+        _store = getattr(self, "_boundary_snapshot_store", None)
+        if _store is not None:
+            try:
+                _snap_pending = float(getattr(_store, "_pending_bytes", 0)) / 1024**3
+            except Exception:
+                pass
+        _paged_pool = -1.0
+        _paged = getattr(self, "paged_ssd_cache_manager", None)
+        if _paged is not None:
+            try:
+                _paged_pool = float(
+                    getattr(_paged, "_pool_bytes", 0) or 0
+                ) / 1024**3
+            except Exception:
+                pass
+        logger.warning(
+            "[DEBUG-guard] churn: mlx_cache=%.2fGB snapshot_pending=%.2fGB "
+            "paged_pool=%.2fGB",
+            _cache_mem, _snap_pending, _paged_pool,
         )
         message = (
             "Prefill context too large for available memory "
