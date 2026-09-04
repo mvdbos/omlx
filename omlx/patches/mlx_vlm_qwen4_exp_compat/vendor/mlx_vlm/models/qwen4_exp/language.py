@@ -44,6 +44,8 @@ _PLE_RUNTIME_MODE = "resident"
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 # Identity cache: keep the array alive so CPython cannot recycle id().
 _TEXT_MROPE_EQUAL_PLANES: list[tuple[Any, int, bool]] = []
+_LAST_QSA_PATH_LOG: tuple[Any, ...] | None = None
+logger = logging.getLogger("omlx.qwen4_qsa")
 
 
 def _broadcast_text_mrope_position_ids(
@@ -107,6 +109,66 @@ def _split_text_mrope_positions(
     if position_ids.ndim == 3:
         return position_ids[0], position_ids
     return position_ids, position_ids
+
+
+def _log_qsa_prefill_path(
+    path: str,
+    *,
+    kv_len: int,
+    query: int,
+    position_ndim: int | None,
+) -> None:
+    global _LAST_QSA_PATH_LOG
+    key = (path, kv_len, query, position_ndim)
+    if key == _LAST_QSA_PATH_LOG:
+        return
+    _LAST_QSA_PATH_LOG = key
+    logger.info(
+        "qwen4 QSA prefill path=%s query=%d kv_len=%d position_ids.ndim=%s",
+        path,
+        query,
+        kv_len,
+        position_ndim,
+    )
+
+
+def _python_cache_offset(offset: Any) -> int:
+    """Scalar KV length for logging. Batched offsets use the longest row.
+
+    ``BatchQSAKVCache.offset`` is an ``mx.array`` of per-row lengths. ``int()``
+    on that array raises ``[convert] Only length-1 arrays...`` and used to
+    abort the engine before eligibility could fail closed onto the official
+    path. Logging still wants one number; the longest row is the conservative
+    choice for ``kv_len``.
+    """
+    if offset is None:
+        return 0
+    if isinstance(offset, (int, np.integer)):
+        return int(offset)
+    shape = getattr(offset, "shape", None)
+    if shape is None:
+        try:
+            return int(offset)
+        except (TypeError, ValueError):
+            return 0
+    size = 1
+    for dim in shape:
+        size *= int(dim)
+    if size <= 1:
+        value = offset.reshape(-1)[0] if size == 1 else offset
+        return int(value.item()) if hasattr(value, "item") else int(value)
+    return int(mx.max(offset).item())
+
+
+def _promote_index_positions_to_3d(positions: mx.array, planes: int) -> mx.array:
+    if positions.ndim == 3:
+        if int(positions.shape[0]) != planes:
+            raise ValueError(
+                "QSA indexer mRoPE plane count mismatch during cache extend: "
+                f"{tuple(int(d) for d in positions.shape)} vs planes={planes}"
+            )
+        return positions
+    return mx.broadcast_to(positions[None], (planes, *positions.shape))
 
 
 @dataclass(frozen=True)
@@ -1514,6 +1576,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
         target_verify: bool = False,
     ) -> mx.array:
+        query = int(x.shape[1]) if x.ndim == 3 else 0
+        kv_len = _python_cache_offset(getattr(cache, "offset", 0)) + query
+        position_ndim = (
+            int(position_ids.ndim) if isinstance(position_ids, mx.array) else None
+        )
         if self._gathered_text_decode_eligible(
             x,
             mask,
@@ -1533,10 +1600,23 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             target_verify,
         ):
             cache._omlx_last_prefill_gathered = True
+            _log_qsa_prefill_path(
+                "gathered",
+                kv_len=kv_len,
+                query=query,
+                position_ndim=position_ndim,
+            )
             return self._gathered_text_prefill(x, cache, position_ids)
 
         if cache is not None and x.ndim == 3 and x.shape[1] > 1:
             cache._omlx_last_prefill_gathered = False
+        if query > 1:
+            _log_qsa_prefill_path(
+                "mask_dense",
+                kv_len=kv_len,
+                query=query,
+                position_ndim=position_ndim,
+            )
         qsa_mask = self.indexer(
             x,
             cache,
