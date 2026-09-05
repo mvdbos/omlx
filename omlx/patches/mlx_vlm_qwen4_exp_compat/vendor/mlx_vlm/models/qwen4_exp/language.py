@@ -41,6 +41,7 @@ from .qsa_fast import (
 from . import hc_fused
 
 logger = logging.getLogger(__name__)
+from . import hc_fused
 
 # TurboQuant KV quantization for the QSA full-attention layers (Fix 2). The
 # import is guarded because the TurboQuant kernels live in mlx_vlm/omlx and may
