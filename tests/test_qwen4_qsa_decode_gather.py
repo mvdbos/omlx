@@ -61,6 +61,7 @@ def _tiny_text_config():
 
 
 def test_qwen4_decode_gathers_budget_and_tail_and_matches_official(monkeypatch):
+    # The fixture prefill is 10 rows; lower the gathered width gate for it.
     monkeypatch.setenv("OMLX_QWEN4_GATHERED_MIN_QUERY", "2")
     config = _tiny_text_config()
     import mlx_vlm.models.qwen4_exp.language as language
