@@ -653,6 +653,28 @@ def test_qwen4_gathered_qsa_prefill_matches_official_mask_path(monkeypatch):
     ).item()
 
 
+def test_qwen4_prefill_publishes_the_executed_route(monkeypatch):
+    config = _tiny_config()
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpAttention
+
+    attention = Qwen4ExpAttention(config.text_config)
+    mx.eval(attention.parameters())
+    hidden = mx.random.normal((1, 20, config.text_config.hidden_size))
+
+    gathered_cache = QSAKVCache()
+    mx.eval(attention(hidden, mask="causal", cache=gathered_cache))
+    assert gathered_cache._omlx_last_prefill_gathered is True
+
+    monkeypatch.setattr(
+        Qwen4ExpAttention,
+        "_gathered_text_prefill_eligible",
+        staticmethod(lambda *args, **kwargs: False),
+    )
+    dense_cache = QSAKVCache()
+    mx.eval(attention(hidden, mask="causal", cache=dense_cache))
+    assert dense_cache._omlx_last_prefill_gathered is False
+
+
 def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
     monkeypatch,
 ):

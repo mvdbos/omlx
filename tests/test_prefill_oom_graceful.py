@@ -505,6 +505,21 @@ def test_predicted_transient_zero_without_signals():
     assert ns._predicted_chunk_transient(4, 1000) == 0.0
 
 
+@pytest.mark.parametrize(
+    ("markers", "predicted", "expected"),
+    [
+        ([True] * 12, False, True),
+        ([True] * 11 + [False], True, False),
+        ([None] * 12, True, True),
+    ],
+)
+def test_qwen4_actual_route_uses_cache_markers_or_prediction(
+    markers, predicted, expected
+):
+    cache = [SimpleNamespace(_omlx_last_prefill_gathered=value) for value in markers]
+    assert Scheduler._qwen4_actual_gathered_pricing(cache, predicted) is expected
+
+
 def test_predicted_transient_drops_dense_ewma_when_qsa_static_is_cheaper():
     """A leftover dense last_delta must not refuse gathered QSA static."""
     from omlx.memory_monitor import make_prefill_memory_profile
@@ -919,12 +934,12 @@ def test_record_chunk_transient_keeps_partial_context_sample():
     assert tracker.last_delta_bytes == partial_delta
 
 
-def test_step_prefill_reclaims_before_first_guard():
+def test_step_prefill_reclaims_before_first_guard_and_records_actual_route():
     events = []
     request = SimpleNamespace(request_id="req-prefill")
     state = _PrefillState(
         request=request,
-        cache=[],
+        cache=[SimpleNamespace(state=None, _omlx_last_prefill_gathered=True)],
         tokens_remaining=sched_mod.mx.array([[1, 2, 3]]),
         last_token=[4],
         tokens_processed=0,
@@ -988,7 +1003,7 @@ def test_step_prefill_reclaims_before_first_guard():
         loop_label="chunked_step",
         kv_len=0,
         requested_step=2,
-        gathered_core=False,
+        gathered_core=True,
     )
 
 
