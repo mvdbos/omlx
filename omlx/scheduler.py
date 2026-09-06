@@ -3417,18 +3417,29 @@ class Scheduler:
                 f"cache layers to {bits}-bit{skip_msg}"
             )
 
-    def _qwen4_text_gathered_pricing(self, text_only: bool) -> bool:
-        """True when this engine can price Qwen4 text prefill as gathered QSA.
-
-        Callers that do not know whether the request is text-only must pass
-        False. Preflight and prefill then share an argument instead of a
-        mutable flag on the shared monitor.
-        """
+    def _qwen4_text_gathered_pricing(
+        self, text_only: bool, *, query_tokens: int, cache_tokens: int
+    ) -> bool:
+        """Predict the Qwen4 text-prefill route for one concrete chunk."""
         if text_only is not True:
             return False
         monitor = getattr(self, "memory_monitor", None)
-        checker = getattr(monitor, "is_qwen4_gathered_prefill_profile", None)
-        return callable(checker) and checker() is True
+        checker = getattr(monitor, "qwen4_gathered_prefill_route", None)
+        return callable(checker) and checker(query_tokens, cache_tokens) is True
+
+    @staticmethod
+    def _qwen4_actual_gathered_pricing(
+        cache: list[Any], predicted: bool
+    ) -> bool:
+        """Return the QSA route that the just-finished chunk actually used."""
+        routes = [
+            route
+            for item in cache
+            if isinstance(
+                route := getattr(item, "_omlx_last_prefill_gathered", None), bool
+            )
+        ]
+        return all(routes) if routes else predicted
 
     def _do_external_prefill(
         self,
@@ -3459,7 +3470,6 @@ class Scheduler:
             RuntimeError: If memory limit exceeded during prefill.
         """
         n_tokens = len(tokens)
-        gathered_core = self._qwen4_text_gathered_pricing(vlm_embeds is None)
         if n_tokens <= 1:
             # Nothing to prefill, return cache + tokens as-is.
             cache = existing_cache or make_prompt_cache(self.model)
@@ -3503,7 +3513,9 @@ class Scheduler:
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
             request.benchmark_cache_block_size = block_size if boundary_enabled else 0
-        base_size = _cache_base_sizes(prompt_cache) if boundary_enabled else 0
+        base_size = max(int(getattr(request, "cached_tokens", 0)), 0)
+        if boundary_enabled:
+            base_size = _cache_base_sizes(prompt_cache)
         # Sanity check: base_size from cache offsets should match the number
         # of tokens actually cached. A mismatch indicates stale meta_state
         # in a restored RotatingKVCache (e.g. shared layer_meta_states from
@@ -3597,6 +3609,12 @@ class Scheduler:
                     n_to_process = min(n_to_process, delta)
                 n_to_process = max(1, n_to_process)
 
+            cache_tokens = base_size + processed_tokens
+            gathered_core = self._qwen4_text_gathered_pricing(
+                vlm_embeds is None,
+                query_tokens=n_to_process,
+                cache_tokens=cache_tokens,
+            )
             # Adaptive throttle: shrink chunk when entering the caution zone
             # so the hard cap is honored before the chunk-end check. Raises
             # RuntimeError if the min chunk would exceed the cap — the
@@ -3605,8 +3623,13 @@ class Scheduler:
                 n_to_process,
                 request_id=request.request_id,
                 loop_label="external",
-                kv_len=base_size + processed_tokens,
+                kv_len=cache_tokens,
                 gathered_core=gathered_core,
+            )
+            gathered_core = self._qwen4_text_gathered_pricing(
+                vlm_embeds is None,
+                query_tokens=n_to_process,
+                cache_tokens=cache_tokens,
             )
 
             # Pre-chunk safety guard: NEVER submit a chunk whose predicted peak
@@ -3617,12 +3640,27 @@ class Scheduler:
             # floor can't fit (caught by the #1405 path → requeue/clean error).
             n_to_process = self._guard_prefill_chunk(
                 n_to_process,
-                kv_len=base_size + processed_tokens,
+                kv_len=cache_tokens,
                 progress=processed_tokens,
                 loop_label="external",
                 request_id=request.request_id,
                 gathered_core=gathered_core,
             )
+            final_route = self._qwen4_text_gathered_pricing(
+                vlm_embeds is None,
+                query_tokens=n_to_process,
+                cache_tokens=cache_tokens,
+            )
+            if final_route != gathered_core:
+                gathered_core = final_route
+                n_to_process = self._guard_prefill_chunk(
+                    n_to_process,
+                    kv_len=cache_tokens,
+                    progress=processed_tokens,
+                    loop_label="external",
+                    request_id=request.request_id,
+                    gathered_core=gathered_core,
+                )
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -3674,6 +3712,19 @@ class Scheduler:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
             _throttle_post = get_phys_footprint()
+            actual_gathered_core = Scheduler._qwen4_actual_gathered_pricing(
+                prompt_cache, gathered_core
+            )
+            if actual_gathered_core != gathered_core:
+                logger.info(
+                    "Qwen4 prefill pricing route corrected after execution: "
+                    "rid=%s predicted=%s actual=%s query=%d kv_len=%d",
+                    request.request_id,
+                    "gathered" if gathered_core else "mask_dense",
+                    "gathered" if actual_gathered_core else "mask_dense",
+                    n_to_process,
+                    cache_tokens,
+                )
             self._record_chunk_transient(
                 n_to_process,
                 _throttle_pre,
@@ -3682,7 +3733,7 @@ class Scheduler:
                 loop_label="external",
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
-                gathered_core=gathered_core,
+                gathered_core=actual_gathered_core,
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -5162,7 +5213,9 @@ class Scheduler:
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
             request.benchmark_cache_block_size = block_size if boundary_enabled else 0
-        base_size = _cache_base_sizes(prompt_cache) if boundary_enabled else 0
+        base_size = max(int(getattr(request, "cached_tokens", 0)), 0)
+        if boundary_enabled:
+            base_size = _cache_base_sizes(prompt_cache)
         if (
             boundary_enabled
             and hasattr(request, "cached_tokens")
@@ -5238,25 +5291,44 @@ class Scheduler:
         # cleanup paths in _schedule_waiting / _advance_chunked_prefills
         # convert that into a finish_reason="error" output for the client.
         # Chunked prefill is text-only (VLM never builds _PrefillState).
-        gathered_core = self._qwen4_text_gathered_pricing(True)
+        cache_tokens = state.base_size + state.tokens_processed
+        gathered_core = self._qwen4_text_gathered_pricing(
+            True, query_tokens=n, cache_tokens=cache_tokens
+        )
         n = self._adaptive_chunk_size(
             n,
             request_id=state.request.request_id,
             loop_label="chunked_step",
-            kv_len=state.base_size + state.tokens_processed,
+            kv_len=cache_tokens,
             gathered_core=gathered_core,
+        )
+        gathered_core = self._qwen4_text_gathered_pricing(
+            True, query_tokens=n, cache_tokens=cache_tokens
         )
 
         # Pre-chunk safety guard (mirrors the external loop): never submit a
         # chunk whose predicted peak would trip the uncatchable async Metal OOM.
         n = self._guard_prefill_chunk(
             n,
-            kv_len=state.base_size + state.tokens_processed,
+            kv_len=cache_tokens,
             progress=state.tokens_processed,
             loop_label="chunked_step",
             request_id=state.request.request_id,
             gathered_core=gathered_core,
         )
+        final_route = self._qwen4_text_gathered_pricing(
+            True, query_tokens=n, cache_tokens=cache_tokens
+        )
+        if final_route != gathered_core:
+            gathered_core = final_route
+            n = self._guard_prefill_chunk(
+                n,
+                kv_len=cache_tokens,
+                progress=state.tokens_processed,
+                loop_label="chunked_step",
+                request_id=state.request.request_id,
+                gathered_core=gathered_core,
+            )
         if getattr(state.request, "benchmark_trace", False):
             state.request.benchmark_prefill_chunks.append(int(n))
             state.request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -5287,6 +5359,19 @@ class Scheduler:
             mx.eval([c.state for c in state.cache])
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
         _throttle_post = get_phys_footprint()
+        actual_gathered_core = Scheduler._qwen4_actual_gathered_pricing(
+            state.cache, gathered_core
+        )
+        if actual_gathered_core != gathered_core:
+            logger.info(
+                "Qwen4 prefill pricing route corrected after execution: "
+                "rid=%s predicted=%s actual=%s query=%d kv_len=%d",
+                state.request.request_id,
+                "gathered" if gathered_core else "mask_dense",
+                "gathered" if actual_gathered_core else "mask_dense",
+                n,
+                cache_tokens,
+            )
         self._record_chunk_transient(
             n,
             _throttle_pre,
@@ -5295,7 +5380,7 @@ class Scheduler:
             loop_label="chunked_step",
             kv_len=state.base_size + state.tokens_processed,
             requested_step=prefill_step_size,
-            gathered_core=gathered_core,
+            gathered_core=actual_gathered_core,
         )
         self._maybe_record_fixed_state_bytes(state.cache)
         state.tokens_processed += n
@@ -9799,7 +9884,9 @@ class Scheduler:
         kv_exact = int(
             monitor.estimate_resident_kv_bytes(new_tokens, chunk_tokens=floor_chunk)
         )
-        gathered_core = self._qwen4_text_gathered_pricing(text_only)
+        gathered_core = self._qwen4_text_gathered_pricing(
+            text_only, query_tokens=floor_chunk, cache_tokens=kv_len
+        )
         transient = int(
             self._admission_transient_bound(
                 floor_chunk, kv_len, gathered_core=gathered_core
