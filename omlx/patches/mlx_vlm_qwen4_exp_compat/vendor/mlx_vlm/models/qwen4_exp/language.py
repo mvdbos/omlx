@@ -2309,7 +2309,6 @@ class _SafeTensorMMap:
             self.path.name,
             self._rearm_count,
         )
-
     def close(self):
         if self._mapping is not None:
             self._mapping.close()

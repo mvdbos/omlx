@@ -1391,8 +1391,6 @@ def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(
     assert reader._rearm_count == 2
     assert not any(reader._seen_pages)
     pread.assert_not_called()
-
-
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
