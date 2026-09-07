@@ -4,7 +4,6 @@ import gc
 import json
 import logging
 import math
-import time
 import mmap
 import os
 import struct
@@ -2548,8 +2547,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 tv.append((np.frombuffer(rd._mapping, dtype=npdt,
                                          count=shp[0] * shp[1],
                                          offset=off).reshape(shp), view_dt))
-                tio.append((rd._file.fileno(), off,
-                            shp[1] * np.dtype(npdt).itemsize))
+                tio.append((rd, off, shp[1] * np.dtype(npdt).itemsize))
             io.append(tio)
             views.append(tv)
         try:
@@ -2562,8 +2560,6 @@ class DiskBackedShardedEmbedding(nn.Module):
             "views": views,
             "hot": OrderedDict(),
             "cap": (max(0, hot_mb) * 2 ** 20) // row_bytes,
-            "pool": ThreadPoolExecutor(max_workers=16,
-                                       thread_name_prefix="ple-warm"),
         }
         self._omlx_ple_fast = st
         return st
@@ -2583,32 +2579,29 @@ class DiskBackedShardedEmbedding(nn.Module):
             local = miss - offsets[shard]
             order = np.argsort(shard, kind="stable")
             shard_s, local_s, miss_s = shard[order], local[order], miss[order]
-            work = []
-            for si, lr in zip(shard_s, local_s):
-                for spec in io[int(si)]:
-                    if spec is not None:
-                        fd, base, rb = spec
-                        work.append((fd, base + int(lr) * rb, rb))
-            if work:
-                step = max(1, (len(work) + 15) // 16)
-
-                def _touch(chunk):
-                    for fd, off, rb in chunk:
-                        os.pread(fd, rb, off)
-
-                list(st["pool"].map(
-                    _touch,
-                    [work[k:k + step] for k in range(0, len(work), step)]))
             bounds = np.searchsorted(shard_s, np.arange(len(self.shard_sizes) + 1))
             for si in np.unique(shard_s):
                 lo, hi = bounds[si], bounds[si + 1]
                 rows_l = local_s[lo:hi]
+                specs = [spec for spec in io[int(si)] if spec is not None]
+                fully_seen = False
+                if rows_l.size > 8:
+                    seen = [
+                        rd._prefetch_missing_pages(rows_l, base, rb)
+                        for rd, base, rb in specs
+                    ]
+                    fully_seen = all(seen)
+                gather_start = time.perf_counter() if fully_seen else None
                 (wv, _wd), sv_p, bv_p = views[int(si)]
                 sv = sv_p[0] if sv_p else None
                 bv = bv_p[0] if bv_p else None
                 w = np.ascontiguousarray(wv[rows_l])
                 sc = np.ascontiguousarray(sv[rows_l]) if sv is not None else None
                 bi = np.ascontiguousarray(bv[rows_l]) if bv is not None else None
+                if gather_start is not None:
+                    elapsed = time.perf_counter() - gather_start
+                    for rd in {spec[0] for spec in specs}:
+                        rd._rearm_if_slow(elapsed, rows_l.size)
                 for j, gid in enumerate(miss_s[lo:hi]):
                     # .copy() so a cached row owns its bytes; a view would pin
                     # the whole fetched block and unbound OMLX_QWEN4_PLE_HOT_MB.
@@ -2709,7 +2702,6 @@ class DiskBackedShardedEmbedding(nn.Module):
             state["views"].clear()
             state["io"].clear()
             state["hot"].clear()
-            state["pool"].shutdown(wait=False)
             try:
                 delattr(self, "_omlx_ple_fast")
             except AttributeError:

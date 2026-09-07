@@ -1257,23 +1257,50 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path):
     embedding.close()
 
 
-@pytest.fixture
-def disk_ple_reader(tmp_path):
+def test_disk_backed_ple_page_prefetch_returns_identical_rows(
+    tmp_path, monkeypatch
+):
+    """mincore+pread cold prefetch must not perturb gathered bytes.
+
+    Regression guard for the cold-only prefetch path in _SafeTensorMMap:
+    166-byte rows over a multi-page span straddle page boundaries often,
+    so any page-math mistake surfaces as corrupted rows.
+    """
+    import numpy as np
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp import language as ple
 
-    # 166-byte rows exercise reads that straddle page boundaries.
-    dense = (mx.arange(4096 * 83).reshape(4096, 83) / 3.0).astype(mx.bfloat16)
-    path = tmp_path / "ple.safetensors"
-    mx.save_safetensors(str(path), {"weight": dense})
-    reader = ple._SafeTensorMMap(path)
+    prefix = (
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    )
+    rows, dims = 4096, 83
+    dense = (
+        mx.arange(rows * dims, dtype=mx.float32).reshape(rows, dims) / 3.0
+    ).astype(mx.bfloat16)
+    filename = "model-00001-of-00001.safetensors"
+    mx.save_safetensors(
+        str(tmp_path / filename),
+        {f"{prefix}.shard_0.weight": dense},
+        metadata={"format": "mlx"},
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {f"{prefix}.shard_0.weight": filename}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("OMLX_QWEN4_PLE_HOT_MB", "0")
+    embedding = DiskBackedShardedEmbedding(
+        tmp_path, prefix, num_embeddings=rows, dims=dims, num_shards=1
+    )
     try:
         yield ple, reader, dense
     finally:
         reader.close()
 
 
-def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(tmp_path, caplog):
+def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(
+    tmp_path, caplog, monkeypatch
+):
     """A warm gather that lags memcpy must re-arm the bitmap exactly once.
 
     Regression guard for the eviction re-arm: once every page is marked
@@ -1307,6 +1334,7 @@ def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(tmp_path, caplog):
         encoding="utf-8",
     )
 
+    monkeypatch.setenv("OMLX_QWEN4_PLE_HOT_MB", "0")
     embedding = DiskBackedShardedEmbedding(
         tmp_path, prefix, num_embeddings=rows, dims=dims, num_shards=1
     )
@@ -1331,9 +1359,7 @@ def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(tmp_path, caplog):
             # re-warms through the fresh path.
             ple._PLE_REARM_FLOOR_SECONDS = 0.0
             ple._PLE_REARM_PER_ROW_SECONDS = 0.0
-            with caplog.at_level(
-                logging.INFO, logger="mlx_vlm.models.qwen4_exp.language"
-            ):
+            with caplog.at_level(logging.INFO, logger=ple.logger.name):
                 embedding(query)
             assert sum(reader._seen_pages) == 0
             assert reader._rearm_count == 1
