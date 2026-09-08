@@ -71,7 +71,7 @@ _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 # Identity cache: keep the array alive so CPython cannot recycle id().
 _LAST_QSA_PATH_LOG: dict[tuple[str, int, int | None], float] = {}
 _QSA_PATH_LOG_MIN_INTERVAL_S = 5.0
-logger = logging.getLogger("omlx.qwen4_qsa")
+_qsa_logger = logging.getLogger("omlx.qwen4_qsa")
 _TEXT_MROPE_EQUAL_PLANES: list[tuple[Any, int, bool]] = []
 
 
@@ -159,6 +159,8 @@ def _log_qsa_prefill_path(
     query: int,
     position_ndim: int | None,
 ) -> None:
+    if not _qsa_logger.isEnabledFor(logging.INFO):
+        return
     # Consecutive-key dedup alone never fires: a decode loop alternates
     # (path, query, ndim) every cycle (ndim 3 <-> None in interleaved
     # requests) and kv_len changes on every call. Throttle each distinct
@@ -170,7 +172,7 @@ def _log_qsa_prefill_path(
     if last is not None and now - last < _QSA_PATH_LOG_MIN_INTERVAL_S:
         return
     _LAST_QSA_PATH_LOG[key] = now
-    logger.info(
+    _qsa_logger.info(
         "qwen4 QSA prefill path=%s query=%d kv_len=%d position_ids.ndim=%s",
         path,
         query,
