@@ -180,13 +180,14 @@ def _log_qsa_prefill_path(
 
 
 def _python_cache_offset(offset: Any) -> int:
-    """Scalar KV length for logging. Batched offsets use the longest row.
+    """Scalar KV length for logging; array (batched) offsets return 0.
 
     ``BatchQSAKVCache.offset`` is an ``mx.array`` of per-row lengths. ``int()``
     on that array raises ``[convert] Only length-1 arrays...`` and used to
     abort the engine before eligibility could fail closed onto the official
-    path. Logging still wants one number; the longest row is the conservative
-    choice for ``kv_len``.
+    path; evaluating it for logging would sync the batched decode hot path
+    (upstream asserts no GPU scalar reads there). The logger only needs one
+    number, and the batched path is noise for it anyway, so report 0.
     """
     if offset is None:
         return 0
@@ -202,9 +203,8 @@ def _python_cache_offset(offset: Any) -> int:
     for dim in shape:
         size *= int(dim)
     if size <= 1:
-        value = offset.reshape(-1)[0] if size == 1 else offset
-        return int(value.item()) if hasattr(value, "item") else int(value)
-    return int(mx.max(offset).item())
+        return 0
+    return 0
 
 
 def _promote_index_positions_to_3d(positions: mx.array, planes: int) -> mx.array:
