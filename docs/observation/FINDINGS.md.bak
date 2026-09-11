@@ -1,0 +1,539 @@
+# omlx / qwen4_exp — Session Observation Log
+
+Monitoring a long autonomous pi session (death-rally project) driving the local omlx
+server (`Qwen3.8-Flash-Next-oQ4e-mtp`, qwen4 QSA architecture) with growing contexts.
+Goal: capture reproducible evidence of decode / prefill / context / throttling /
+compaction anomalies to guide omlx optimization.
+
+## Executive Summary
+
+Observed one full agent-session cycle on the new runtime (11:29:32 → 13:03 local):
+context grew 16k → 220k tokens, one pi compaction occurred, and the context is
+regrowing (79k at 13:03). 166 server requests analyzed. The dominant costs, in
+order of impact:
+
+1. **Decode speed falls from ~87 tok/s (16k ctx) to ~45 tok/s (200k ctx) — but
+   the per-call cost is flat until ~100k.** The decline is driven by MTP
+   speculative acceptance dropping 91% → 63–64% (tok/cycle 2.8 → 1.7), not by
+   attention kernels. (F1, F2)
+2. **Compaction is a 192 s stall**: pi's first compaction sent a 138k-token
+   summarization prompt that shared 29/138468 tokens with the cache — full
+   re-prefill 160 s + summary decode 29 s. The `Chat completion` line's
+   `50.4 tok/s` hides this (it mixes prefill and decode). (F14, F5)
+3. **Prefix cache is fragile at the boundaries**: 38 "Skipping cache store
+   (boundary_snapshot_unavailable)" events silently drop cacheable prefixes,
+   and any pi-side context restructure (plan mode, compaction) invalidates the
+   whole cache, forcing full re-prefills at ~640–870 tok/s. (F5, F6, F9)
+4. **Throttle accounting shows a fixed 16.1 GB overhead** (stepping to
+   17.2 GB above ~170k context, and 33.8 GB occasionally) plus per-request
+   deltas up to +22 GB — needs accuracy review; 36 "pricing route corrected"
+   events show the predicted prefill path was wrong. (F7, F8)
+5. **A periodic "Materialized decode KV cache state: 122 arrays" runs every
+   ~5 s during decode** (time-triggered, context-independent) and is currently
+   uninstrumented; decode-step gaps around it are 2.6 s vs 84 ms baseline,
+   though net wall-vs-backbone overhead is only ~6%. (F4)
+6. **MTP parking (fallback to standard decode) fired 194 times**, with
+   escalating 128→256→512 backoff — check the park threshold at long context. (F3)
+7. **No prefill memory-guard rejections on the new runtime** even at 220k
+   context (old runtime rejected at ~150–170k) — the guard change works. (F13)
+8. Host memory: omlx RSS stable 40–45 GB, free% oscillating 28–94% per decode
+   burst, no swap growth; SSD tier writes ~54 MB/block (5.5+ GB over the run).
+   (F12, F11)
+
+Top optimization targets for qwen4_exp, ranked: **MTP acceptance at long
+context** (biggest decode win), **compaction/summarization prefill overlap &
+cache-merge** (biggest latency win), **boundary-snapshot reliability** (why 38
+stores were skipped), **throttle overhead accounting** (fixed 16–17 GB charge),
+and **instrumenting the 5 s KV materialization** to confirm it never blocks
+decode.
+
+## Time conventions & runtime boundary (important)
+
+- **Server log timestamps are local time** (CEST, UTC+02:00): `/Users/matthijs/.omlx/logs/server.log`
+- **Pi session jsonl timestamps are UTC** (suffix `Z`): `…/2026-09-06T09-29-32-302Z_….jsonl`
+- **Runtime boundary**: the monitored pi session started `2026-09-06T09:29:32.302Z`
+  = `11:29:32` local. The omlx server log contains data from an **older omlx runtime**
+  before that (roughly 10:25–11:26 local, prompts 143k–169k, tok/s 24–50). All
+  performance findings below are restricted to the **new runtime** (log lines
+  `>= 2026-09-06 11:29:32` local) unless explicitly marked "old runtime". Analysis
+  window for this doc: session start → `2026-09-06 13:03:52` local.
+
+## Sources
+
+| Source | Path |
+|---|---|
+| omlx server log (live) | `/Users/matthijs/.omlx/logs/server.log` |
+| omlx crash log | `/Users/matthijs/.omlx/logs/crash.log` |
+| pi session (target) | `/Users/matthijs/.pi/agent/sessions/--Users-matthijs-Projects-death-rally--/2026-09-06T09-29-32-302Z_01a0760d-358e-7250-8eef-22b93e837b01.jsonl` |
+| host memory sampler | `docs/observation/host_sampler.sh` → `docs/observation/data/host_mem.csv` (15 s cadence, ran 11:46:25 → 13:03:30 local, 307 samples) |
+| request dataset | `docs/observation/dataset.py` → `docs/observation/data/requests.jsonl` (default cutoff = session start) |
+
+Re-run the analysis:
+
+```bash
+python3 docs/observation/dataset.py /Users/matthijs/.omlx/logs/server.log          # since session start
+python3 docs/observation/dataset.py /Users/matthijs/.omlx/logs/server.log --since "2026-09-06"   # whole day
+```
+
+---
+
+## F1 — Decode tok/s declines from ~87 (16k) to ~45 (200k) context; per-call cost flat until ~100k
+
+**Severity: medium. Observation window: `11:30:39` → `12:06:42` local (85 requests).**
+
+*Corrects an earlier version of this log that mixed in old-runtime data (before
+`11:29:32` local) and concluded a 2.3x degradation with rising per-call cost. With
+the new runtime only, the per-cycle backbone cost is flat and the tok/s decline is
+driven by MTP acceptance (F2).*
+
+End-to-end tok/s by prompt length (from `Chat completion:` lines, new runtime only;
+updated 12:41 local to include the 160k–200k regime):
+
+```
+bucket            n   mean tok/s  min   max
+  0-20000         2      86.8    82.8  90.7
+ 20000-40000      8      74.3    58.7  89.7
+ 40000-60000     10      63.2    54.2  76.3
+ 60000-80000     18      62.2    51.0  76.2
+ 80000-100000    18      56.0    48.5  68.8
+100000-120000    18      52.4    46.9  61.9
+120000-140000    12      50.1    47.0  55.5
+140000-160000     8      47.8    44.7  50.7
+160000-180000    13      45.5    42.8  49.7
+180000-200000     9      45.0    42.1  47.5
+```
+
+`corr(tok/s, prompt) = -0.812`, n=116. The decline is now clearly
+**sub-linear**: −40% from 40k→100k but only −10% from 140k→200k.
+It flattens out around ~45 tok/s.
+
+Per-cycle decode cost by context (from `MTP[…] finish` `timing[backbone=…]`,
+joined to `Scheduled request (uid=N) … (P total)` for the prompt):
+
+```
+ ctx        n   bb/cyc ms   bb/tok ms   tok/cyc  acc%
+  0-20000   2     31.6        11.3        2.80    91
+ 20000-40000  8   30.3        13.2        2.32    85
+ 40000-60000 10   31.2        14.6        2.16    82
+ 60000-80000 18   33.3        15.6        2.15    81
+ 80000-100000 18  33.7        16.9        2.02    76
+100000-120000 18  33.6        17.6        1.92    75
+120000-140000 12  34.5        18.7        1.85    73
+140000-160000  8  36.3        20.3        1.81    71
+160000-180000 13  36.3        21.4        1.71    63
+180000-200000 10  36.9        21.7        1.73    64
+```
+
+`corr(bb/cyc, prompt)` stays weak (+0.4) up to ~100k, **then bb/cyc starts
+creeping up (33.6 → 36.9 ms, +10%) from 100k→200k** — the first sign of
+per-call cost growth, at very long context only.
+`corr(tok/cycle, prompt) = -0.58` remains the dominant driver of the tok/s decline.
+
+**Interpretation**: qwen4's per-call attention cost is flat until ~100k context,
+then grows ~10% by 200k; most of the decode slowdown is speculative-decode
+efficiency (F2). Optimizing = improving MTP acceptance at long context first,
+attention kernels second.
+
+**Reproduction**: `python3 docs/observation/dataset.py /Users/matthijs/.omlx/logs/server.log`
+prints the bucketed table and correlations.
+
+---
+
+## F2 — MTP speculative acceptance falls with context; tok/cycle 2.8→1.9
+
+**Severity: medium. Same window as F1.**
+
+```
+ ctx            n   mean accept%   mean tok/cycle
+  0-20000       2      90.9           2.80
+ 20000-40000    8      85.1           2.32
+ 40000-60000   10      81.8           2.16
+ 60000-80000   18      81.3           2.15
+ 80000-100000  18      76.4           2.08
+100000-120000  18      75.0           1.94
+120000-140000  12      73.0           1.85
+140000-160000   8      71.0           1.81
+160000-180000  13      63.0           1.71
+180000-200000  10      64.0           1.73
+```
+
+`corr(acc%, prompt) = -0.55`, `corr(tok/cycle, prompt) = -0.58` (n=116).
+Accept% falls from ~91% (16k) to ~63–64% (160k–200k) — the decline steepens
+again after 140k. Depth breakdown shows collapses cluster at d2/d3 (e.g.
+`depth[d1=88/116,d2=32/39,d3=3/3]` at `11:45:15.213`), the deeper draft heads
+reject most at long context.
+
+This is the single largest lever for qwen4 decode speed in agentic long-context use.
+
+---
+
+## F3 — MTP parking with escalating backoff (128→256→512 standard tokens)
+
+**Severity: informational / design observation. Window: `11:29:32`→`12:08:00` local.**
+**Counts in window: 194 `finish=parked` events, 144 `re-entry probe` events.**
+
+When acceptance is low the engine "parks" MTP and falls back to standard decode
+for N tokens before re-probing, and the backoff escalates:
+
+```
+2026-09-06 11:53:39,922 … MTP[83] parked for 128 standard tokens before re-entry probe
+2026-09-06 11:53:39,922 … MTP[83] finish=parked tokens=59 cycles=…
+2026-09-06 11:53:53,305 … MTP[83] parked for 128 standard tokens …
+2026-09-06 11:53:56,660 … MTP[83] parked for 256 standard tokens …
+2026-09-06 11:54:02,620 … MTP[83] parked for 512 standard tokens …
+```
+
+Example with accept collapse and re-entry:
+```
+2026-09-06 11:32:18,103 … MTP[35] parked for 128 standard tokens before re-entry probe
+2026-09-06 11:32:18,103 … MTP[35] finish=parked tokens=977 cycles=586 tok/cycle=1.67 accept=389/611 (63.7%) …
+2026-09-06 11:32:20,498 … MTP[35] re-entry probe started after 128 standard tokens
+2026-09-06 11:32:20,708 … MTP[35] re-entry probe succeeded
+```
+
+**Interpretation**: parking is a deliberate protection (fall back to standard
+decode when MTP acceptance is poor) and works (re-entry probes mostly succeed).
+Parking is frequent (194 events in ~2.5 h) — worth checking whether the park
+threshold is well-tuned for long context, since parked segments run at standard
+decode speed (1.67 tok/cycle at `11:32:18` vs 2.05 parked-free at `11:45:15`).
+
+---
+
+## F4 — Periodic "Materialized decode KV cache state: 122 arrays" during decode
+
+**Severity: needs investigation. Window: `11:29:32`→`12:08:00` local. 187 events.**
+
+During long decodes the scheduler logs, at a median interval of **4.85 s**
+(n=183 intervals):
+
+```
+2026-09-06 11:36:15,317 … Materialized decode KV cache state: 122 arrays
+2026-09-06 11:36:19,638 … Materialized decode KV cache state: 122 arrays
+2026-09-06 11:36:23,886 … Materialized decode KV cache state: 122 arrays
+… (every ~4.3–4.9 s during the 11:36:15–11:36:53 decode of a 2534-token reply)
+```
+
+Decode-step gaps around these events (mask_dense steps, n=180 with materialization
+between, n=840 without):
+- with materialization between steps: median **2632 ms**, mean 2827 ms
+- without: median **84 ms**, mean 735 ms
+
+But MTP wall-vs-backbone overhead is only ~6% median (n=66 requests, e.g.
+`MTP[100]`: wall 31.74 s, backbone 30.53 s), so the materialization appears to
+overlap MTP draft work or be amortized into the decode budget rather than fully
+stalling it. In one 41.8 s decode window (`11:36:15`→`11:36:54`, 10 materializations)
+step gaps >1 s summed to 12.9 s (31% of wall).
+
+**Interpretation**: this is likely the QSA indexer/KV state refresh for the
+qwen4 sparse-attention path. It is context-cost-relevant and currently
+uninstrumented. The interval between materializations is **stable at ~5 s
+(median 4.5–5.4 s) up to ~160k context**, and lengthens slightly at very long
+context (since `12:30:00` local, kv 160k–200k: median 5.80 s, n=51; earlier
+buckets by kv_len at the time: 20–40k: 5.36 s; 40–60k: 4.52 s; 60–80k: 4.78 s;
+80–100k: 4.99 s; 100–120k: 5.13 s; 120–140k: 5.22 s; 140–160k: 5.33 s) —
+i.e. it is a **time-triggered periodic refresh, not a token-count trigger**.
+Recommend timing the materialization itself at 100k+ context to see whether it
+blocks the decode loop (see F1: bb/tok still rises ~1.5x even though bb/cyc is
+flat — part of that could be this periodic cost).
+
+---
+
+## F5 — Pi context switch invalidates prefix cache → full re-prefill (63 s stall)
+
+**Severity: high impact on agent-loop latency. Occurred `11:38:33`→`11:39:36` local.**
+
+At `11:38:32.979Z` (= `11:38:32` local) the pi session posted
+`customType: "plan-mode-execute"` with a new 8-step plan. The next omlx request
+(`11:38:32,992` local, `messages=46`) then diverged from all stored prefixes at
+token 382:
+
+```
+2026-09-06 11:38:33,670 … Cache miss for c70fa7d8-30fe-4526-b684-92ed9b9223bb
+2026-09-06 11:38:33,672 … Request c70fa7d8…: prefix probe vs stored d0d4ae74…: common_prefix=382/43008 to…
+```
+
+The server re-prefilled the whole 53961-token prompt in 2048-token chunks
+(`11:38:33`→`11:39:34`, ~61 s, ~885 tok/s), then decoded 109 tokens in ~2 s:
+
+```
+2026-09-06 11:39:36,416 … Chat completion: model=…, 109 tokens in 63.30s (65.7 tok/s), prompt: 53961, …
+```
+
+**The `tok/s` in the completion line mixes prefill and decode** — here 61 of the
+63.3 s is re-prefill, so the reported 65.7 tok/s is misleading for short replies.
+
+pi-side trigger, for correlation:
+```
+{"type":"custom_message","customType":"plan-mode-execute","timestamp":"2026-09-06T09:38:32.980Z", … "Execute the plan. …"}
+```
+
+**Interpretation**: any pi-side context restructuring (plan mode, compaction,
+thread switch) invalidates the omlx prefix cache and costs a full-context
+re-prefill (~1 s per 900 tokens). Mitigations: persist/merge prefix blocks across
+divergence points (block granularity is already 2048; here divergence was at 382,
+so nothing was reusable), or make pi/omlx aware of each other's compaction.
+
+---
+
+## F6 — "Skipping cache store: boundary_snapshot_unavailable" (38 events today)
+
+**Severity: medium (silent cache-ability loss). Examples `11:30:39.302` and
+`11:31:44.158` local.**
+
+```
+2026-09-06 11:30:39,302 … Skipping cache store for 00c36e78-…: reason=boundary_snapshot_unavailable tokens=16782 block_size=2048 available_boundaries=0; storing live non-sliceable state would corrupt later prefix hits
+2026-09-06 11:31:44,158 … Skipping cache store for 9c3806f8-…: reason=boundary_snapshot_unavailable tokens=36244 block_size=2048 avail…
+```
+
+38 such skips today. When this happens the request's new prefix blocks are **not**
+persisted, so the next turn re-prefills more than it should (this is the
+mechanism behind F5's severity — every skip silently degrades prefix reuse).
+The first request of the session (`00c36e78`, `11:30:39`, the session's first
+prompt 16782) skipped its store, meaning even a clean session start doesn't seed
+the cache.
+
+**Interpretation**: boundary snapshots are only available for some requests
+(probably those that crossed 2048-block boundaries during gathered prefill).
+Worth logging *why* (which prefill path ran) alongside each skip, and
+investigating whether small-prefill requests can still store their prefix.
+
+---
+
+## F7 — Throttle accounting: fixed 16.1 GB overhead + discrete jumps; +22.5 GB single grow events
+
+**Severity: medium (memory-accounting accuracy). Window: `11:29:32`→`12:08:00` local, 149 throttle events.**
+
+Overhead distribution (new runtime, through 12:41 local):
+```
+140+  overhead=16111.34MB   (dominant, up to ~170k kv)
+~40  overhead=17153.58MB   (first appears 12:32:01.397 at kv ~174k)
+  9  overhead=33826.33MB
+```
+
+Note the **new discrete level `17153.58MB` (+1.04 GB vs 16111.34) that first
+appears at `12:32:01.397`** — the overhead stepped up discretely as context
+crossed ~170k, suggesting a capacity re-reservation. Examples at 174k–178k:
+```
+2026-09-06 12:32:xx … [throttle:external] … kv_len=174080 delta=19020.70MB static=1867.12MB overhead=17153.58MB debt=0.00MB
+2026-09-06 12:33:xx … [throttle:external] … kv_len=176128 delta=19247.94MB static=1883.12MB overhead=17153.58MB debt=0.00MB
+```
+
+Examples with timestamps:
+```
+2026-09-06 11:45:09,969 … [throttle:external] qwen4-flat rid=867bb1ef… n=2048 kv_len=75776 delta=7682.83MB static=1099.12MB overhead=16111.34MB debt=0.00MB
+2026-09-06 11:45:10,723 … [throttle:external] qwen4-flat rid=867bb1ef… n=410 kv_len=77824 delta=-6212.86MB static=220.68MB overhead=16111.34MB debt=6212.86MB
+2026-09-06 11:56:28,025 … [throttle:external] qwen4-flat rid=274dda21… n=2048 kv_len=106496 delta=22477.70MB static=…   <- largest single grow
+2026-09-06 11:56:13,634 … [throttle:external] qwen4-flat rid=7708d866… n=2048 kv_len=106496 delta=22243.39MB static=…
+2026-09-06 11:51:39,637 … [throttle:external] qwen4-flat rid=9fb28175… n=2048 kv_len=92160 delta=20689.39MB static=…
+```
+
+**Interpretation**: the constant 16.1 GB overhead is likely weights + QSA
+indexer reservation; the occasional 33.8 GB (2.1x) jump suggests an indexer
+doubling path. Single-step `delta` grows of +20–22 GB at kv 92k–106k are large —
+check they don't transiently over-reserve and block scheduling of concurrent
+requests. 46 of 149 events are negative (debt paid back), so the cache is
+actively shrinking too. Max debt observed: 26.5 GB.
+
+---
+
+## F8 — Prefill routing prediction misses: "pricing route corrected after execution" (36 events in new runtime)
+
+**Severity: medium (scheduler accuracy). Examples `11:38:35.116`, `11:38:37.470` local.**
+
+```
+2026-09-06 11:38:35,116 … Qwen4 prefill pricing route corrected after execution: rid=c70fa7d8… predicted=gathered actual=mask_dense q…
+2026-09-06 11:38:37,470 … Qwen4 prefill pricing route corrected after execution: rid=c70fa7d8… predicted=mask_dense actual=gathered q…
+```
+
+Both directions occur (predicted gathered→actual mask_dense, and the reverse).
+This happens on chunked prefills (the same rid appears repeatedly during the
+F5 re-prefill). **Interpretation**: the scheduler's predicted prefill path
+feeds throttling/pricing; 36 corrections mean those decisions were based on the
+wrong path for 36 chunks. Should reduce noise in the throttle accounting (F7).
+
+---
+
+## F9 — Prefill throughput ~760–790 tok/s up to 120k context, ~640 tok/s at 160k+
+
+**Severity: informational (no regression in new runtime). Window: `11:29:32`→`12:08:00` local, 67 samples.**
+
+Measured from gathered-prefill step to next scheduler event (bracketing throttle
+lines), by kv_len (session-start → 12:41 local):
+
+```
+kv       0-20000    n=41 mean=789 tok/s
+kv     20000-40000  n= 4 mean=935
+kv     40000-60000  n= 4 mean=863
+kv    80000-100000  n= 7 mean=733
+kv   100000-120000  n=11 mean=763
+kv   160000-200000  n=28 mean=642  min=426  (since 12:30 local)
+```
+
+**Correction vs the earlier note: prefill throughput IS lower at very long
+context — 642 tok/s at 160k+ vs ~760–790 below 120k (−16%).** The earlier "flat"
+conclusion only held up to ~120k; the 160k+ data (accumulated after 12:30 local)
+shows the drop. At ~640 tok/s a 3k-token uncached tail costs ~4.7 s per turn.
+
+---
+
+## F10 — Prior hard crash: Fatal Python error: Aborted (pre-session, timestamp unknown)
+
+**Severity: high (recurrence risk). Timestamp: NOT recoverable — crash.log has no
+header timestamps; predates this session.**
+
+```
+Fatal Python error: Aborted
+Thread … (most recent call first):
+  … omlx/scheduler.py line 1460 in _do_external_prefill
+  … omlx/scheduler.py line 3370 in _schedule_waiting
+  … omlx/scheduler.py line 4018 in step
+Thread … (most recent call first):
+  … omlx/cache/boundary_snapshot_store.py line 318 in _writer_loop
+Thread … (most recent call first):
+  … omlx/cache/paged_ssd_cache.py line 962 in _writer_loop
+```
+
+Stuck threads span the exact phases that run concurrently in this session
+(external prefill, boundary-snapshot writer, SSD-cache writer — see F5/F6).
+Monitor for a fresh `Fatal Python error` while this session runs.
+
+---
+
+## F11 — SSD tier-cache write volume: ~54.4 MB/block, 101 blocks in window
+
+**Severity: informational. Window: `11:29:32`→`12:08:00` local. Example `11:30:44.526`.**
+
+```
+2026-09-06 11:30:44,526 … Enqueued block for SSD cache write: 5b7219ca299cc85d…, size=54.30 MB
+```
+
+101 blocks × ~54.4 MB ≈ **5.5 GB written to SSD tier in ~2.6 h** by a single
+agent session. Each turn stores the boundary snapshot (48 layers, e.g.
+`Using boundary cache snapshot … storing 77824/78478 tokens (skipping trailing
+partial block…)` at `11:45:15.221`). SSD write amplification is worth tracking
+over a full day; consider whether every-turn full-snapshot persists are needed
+vs. delta blocks.
+
+---
+
+## F12 — Host memory: RSS stable 41–45 GB, free% oscillates 28–94% per decode burst
+
+**Severity: informational. Sampler started `11:46:25` local; window `11:46:25`→`12:08:00`.**
+
+Samples (15 s cadence, `host_mem.csv`):
+```
+2026-09-06T12:05:45+02:00 rss=43014MB cpu=67.7 load=3.05 free%=34
+2026-09-06T12:06:00+02:00 rss=44742MB cpu=39.4 load=3.49 free%=28
+2026-09-06T12:06:45+02:00 rss=43118MB cpu= 2.4 load=3.99 free%=94
+2026-09-06T12:07:15+02:00 rss=43191MB cpu=101.4 load=4.03 free%=32
+```
+
+RSS range 41.1–44.9 GB (peaks at `12:06:00` and `12:07:00`), swap 0.12 MB.
+free% drops to 28–36% during decode bursts and returns to 94% between requests —
+memory pressure is bursty but never sustained; no swap growth. Matches the
+throttle model in F7 (large deltas grow/shrink per request).
+
+---
+
+## F13 — Prefill memory-guard rejections at high context (old runtime, watch for recurrence)
+
+**Severity: high when it fires. Old-runtime examples: `10:06:10.012`, `10:18:10.084`, and a near-miss throttle at `11:18:26.688` local. Zero occurrences on the new runtime through `12:41` local even though context reached 198k — the new runtime's guard has not fired.**
+
+```
+2026-09-06 10:06:10,012 - omlx.scheduler - WARNING - Request f4d4b079… rejected by prefill memory guard: Prefill would require ~118.67 GB peak (current 91.93 GB + KV+SDPA 26.73 GB) but dynamic ceiling is 109.93 GB.
+2026-09-06 10:18:10,084 - omlx.scheduler - WARNING - Request 46aadbc8… rejected by prefill memory guard: Prefill would require ~114.31 GB peak (current 87.56 GB + KV+SDPA 26.75 GB) but dynamic ceiling is 109.83 GB.
+2026-09-06 11:18:26,688 - omlx.scheduler - INFO - Prefill throttled for 620a52fd…: chunk 1445 -> 416 (usage 97.85GB vs sizing target 103.99GB, dynamic ceiling 115.55GB)
+```
+
+Both rejections are **before** the session start (`11:29:32` local) so they ran
+on the old runtime, but they show the guard actively rejecting/trimming prefills
+when KV+SDPA peaks exceed the dynamic ceiling. The 11:18 event shows the
+recovery path (chunk shrunk 1445→416). **Watch for this warning on the new
+runtime as the session approaches 150k+ context** — a rejection mid-session
+would surface as a failed request to the pi agent.
+
+---
+
+## F14 — pi compaction: full-context summarization costs 192 s (re-prefill 160 s + summary decode 29 s)
+
+**Severity: high (agent-loop stall). Occurred `12:49:51` → `12:53:32` local on the new runtime.**
+
+First compaction of the session, captured end-to-end.
+
+### Sequence (server log, local time)
+
+```
+12:49:51,439  Chat completion: … prompt: 220531 …          <- last turn before compaction (max context)
+12:49:51,505  Chat completion request received: … messages=2, stream=True …   <- the summarization request
+12:49:52,006  Request 55ddf39f…: prefix probe vs stored 8f251450…: common_prefix=29/138468 tokens (~0 b…)
+12:49:52,008  Reserved QSA indexer capacity for 138467 tokens across 12 caches (no mid-prefill doubling)
+12:49:53,265  [throttle:external] … n=2048 kv_len=0 delta=-9087.80MB …   <- old 220k KV released
+12:49:53,265 → 12:52:32,830  full re-prefill of 138,468 tokens in 27× 2048-token chunks (~159 s, ~870 tok/s)
+12:52:34,588  Scheduled request 55ddf39f… (uid=166) with 1 tokens to process (138468 total), with cache
+12:52:34,660  MTP path activated for uid=166 … primed=0
+12:53:03,781  MTP[166] finish=stop tokens=1463 cycles=783 tok/cycle=1.87 accept=678/934 (72.6%) …
+12:53:03,866  Chat completion: … 1462 tokens in 192.11s (50.4 tok/s), prompt: 138468, finish_reason=stop
+12:53:31,981  pi-side compaction event (see below)
+12:53:31,980  Chat completion: … 969 tokens in 28.08s (71.9 tok/s), prompt: 12152   <- fresh compacted context
+```
+
+### pi-side event (UTC)
+
+```json
+{"type": "compaction", "id": "07dd5422", "parentId": "00f22077",
+ "timestamp": "2026-09-06T10:53:31.981Z",
+ "summary": "\n\n## Goal\nDifferentiate tyre skid marks by surface …"}
+```
+
+### Host memory during the event (host_mem.csv, 15 s cadence)
+
+```
+12:49:56  rss=40237MB cpu=18.3 free%=34
+12:50:41  rss=40375MB cpu=12.1 free%=30
+12:51:42  rss=40542MB cpu=11.9 free%=28
+12:52:42  rss=40688MB cpu=79.9 free%=32   <- decode phase begins
+12:52:57  rss=40801MB cpu=73.6 free%=32
+```
+RSS stayed ~40 GB — no memory spike; the 220k KV was released (`delta=-9087.80MB`) and the 138k prompt re-prefilled within the same ~40 GB envelope.
+
+### What this means
+
+1. **The reported `50.4 tok/s` is misleading**: 160 of the 192 s is re-prefill;
+   pure decode was 1463 tokens / 29.1 s = **50.3 tok/s** at 138k context —
+   consistent with F1. The `Chat completion` line mixes prefill and decode.
+2. **Compaction is a full cache invalidation**: `common_prefix=29/138468` — the
+   compacted prompt shares essentially nothing with the stored 220k context, so
+   the whole 138k prompt is re-prefilled (~159 s at ~870 tok/s).
+3. **Post-compaction the cycle restarts**: prompt drops 220531 → 138468 (summary
+   request) → 12152 (fresh compacted context), and decode speed recovers to
+   71.9 tok/s. Prompt then regrows (45148 at 12:54:08, 45893 at 12:54:12).
+4. The compaction summary itself (1462 tokens) decoded at tpc=1.87, accept 72.6%
+   — normal MTP behavior at 138k, not degraded.
+
+**Optimization targets**: (a) make the summarization request cheaper — the
+138k-token summarization prompt is ~60% of the pre-compaction context; if pi
+passed only the segments needing summary, re-prefill shrinks proportionally;
+(b) prefix-cache the pre-compaction context so a rollback/merge can reuse KV
+blocks instead of a full re-prefill; (c) stream first summary tokens earlier
+(prefill in smaller chunks + start decode overlap).
+
+---
+
+## Appendix — context growth & compaction watch
+
+Prompt trajectory (new runtime): `16782` (11:30:39) → `92364` (11:51:08) →
+`160007` (12:23:26) → `220531` (12:49:51, max pre-compaction) →
+**compaction at 12:49:51–12:53:32 (F14)** → `12152` (12:53:32, fresh compacted
+context) → `45893` (12:54:12, regrowing).
+
+Compaction happened **once** so far (see F14 for the full trace). Expected:
+context regrows toward ~200k and a second compaction will occur — use F14's
+numbers to compare (re-prefill cost scales with the summarization prompt size,
+~870 tok/s).
+
+## Tooling
+- `docs/observation/host_sampler.sh` — detached 15 s host sampler
+  (RSS, load, free %, pageins, decompressions, swap). PID in
+  `data/host_sampler.pid`. Stop: `kill $(cat data/host_sampler.pid)`.
+- `docs/observation/dataset.py` — per-request dataset + correlations
+  (default cutoff = session start `2026-09-06 11:29:32`).
