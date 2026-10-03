@@ -303,3 +303,10 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
+
+[tool.pyright]
+# Resolve imports (mlx, mlx_lm, transformers) from the project venv instead of
+# the PATH interpreter. Paths are relative to this file, so it works for any
+# checkout with a root .venv.
+venvPath = "."
+venv = ".venv"
