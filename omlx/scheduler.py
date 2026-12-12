@@ -70,6 +70,7 @@ from .prefill_boundaries import (
     should_emit_prefill_boundary,
 )
 from .prefill_progress import get_prefill_tracker
+from .prefill_markers import mark
 from .prefill_transient_tracker import PrefillTransientTracker
 from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .speculative.processing_sampler import (
@@ -3944,6 +3945,17 @@ class Scheduler:
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
         Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array)
+        # Diagnostic (OMLX_PREFILL_PROFILE=1): per-request prefill accounting. The
+        # model interval is the existing forward + mx.eval([c.state ...]) window;
+        # no extra evaluation is added for timing. Phase totals are snapshotted so
+        # cache-management work can be separated from the model interval.
+        _prof_on = os.environ.get("OMLX_PREFILL_PROFILE") == "1"
+        _prof_wall_start = time.perf_counter()
+        _prof_model_ms = 0.0
+        _prof_chunks = 0
+        _prof_phase_before = dict(getattr(self, "_phase_total_ms", {}))
+        # Capture-boundary marker: start of the whole prompt prefill (all chunks).
+        mark("prefill_begin", rid=request.request_id)
         while input_arr.shape[1] > 0:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
@@ -4085,6 +4097,9 @@ class Scheduler:
                     if extra_kwargs:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+            if _prof_on:
+                _prof_model_ms += _trace_model_ms
+                _prof_chunks += 1
             _, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
             # Charge the chunk everything it grew above live arrays, including
             # the pool it filled, so the next chunk after a clear is priced.
@@ -4315,6 +4330,32 @@ class Scheduler:
             with mx.stream(self._stream):
                 _materialize_cache_storage(prompt_cache)
 
+        if _prof_on:
+            _prof_wall_ms = (time.perf_counter() - _prof_wall_start) * 1000.0
+            _prof_phases = {
+                name: total - _prof_phase_before.get(name, 0.0)
+                for name, total in getattr(self, "_phase_total_ms", {}).items()
+                if total - _prof_phase_before.get(name, 0.0) > 0.1
+            }
+            _uncached = processed_tokens
+            logger.info(
+                "[prefill-profile] rid=%s prompt=%d cached=%d uncached=%d chunks=%d "
+                "model_eval_ms=%.1f prefill_wall_ms=%.1f model_share=%.3f tps=%.1f "
+                "phase_ms=%s",
+                request.request_id,
+                total_length,
+                getattr(request, "cached_tokens", 0),
+                _uncached,
+                _prof_chunks,
+                _prof_model_ms,
+                _prof_wall_ms,
+                _prof_model_ms / _prof_wall_ms if _prof_wall_ms > 0 else 0.0,
+                _uncached / (_prof_model_ms / 1000.0) if _prof_model_ms > 0 else 0.0,
+                {k: round(v, 1) for k, v in sorted(_prof_phases.items())} or "{}",
+            )
+
+        # Capture-boundary marker: end of prompt prefill, before insert()/decode.
+        mark("prefill_end", rid=request.request_id, tokens=processed_tokens)
         return prompt_cache, last_token
 
     # ------------------------------------------------------------------

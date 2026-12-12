@@ -63,6 +63,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from omlx._version import __version__
 
+from .prefill_markers import mark
+
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -3726,6 +3728,7 @@ async def create_completion(
     _: bool = Depends(verify_inference_api_key),
 ):
     """Create a text completion."""
+    mark("req_begin")
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -4975,6 +4978,7 @@ async def stream_completion(
         ):
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
+                mark("first_token")
             last_output = output
 
             chunk_text = output.new_text
