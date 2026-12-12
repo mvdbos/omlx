@@ -683,6 +683,64 @@ class _MtpStats:
     mtp_head_ms: float = 0.0  # cumulative time inside MTP-head forwards
     sample_ms: float = 0.0  # cumulative time in sampling + acceptance check
     cache_ops_ms: float = 0.0  # cumulative time in trim / rollback restore
+    # PROBE-ONLY verify-forward attribution (OMLX_MTP_VERIFY_PROFILE=1).
+    probe_indexer_ms: float = 0.0  # QSA indexer scoring+mask in verify forward
+    probe_attn_ms: float = 0.0  # QSA attention module (proj+SDPA+o_proj) verify
+    probe_gdn_ms: float = 0.0  # GDN layers in verify forward
+    probe_moe_ms: float = 0.0  # MoE layers in verify forward
+    probe_head_ms: float = 0.0  # MTP-head QSA attention windows
+
+
+# ---------------------------------------------------------------------------
+# PROBE-ONLY MTP verify-forward attribution helpers (OMLX_MTP_VERIFY_PROFILE=1).
+# Bridge to the counters installed in the Qwen4Exp language module. Every
+# function is a no-op unless the env var is set, and imports are deferred so
+# the probe can never affect normal operation or non-Qwen4 models.
+# ---------------------------------------------------------------------------
+def _qwen4_profile_enabled() -> bool:
+    return os.environ.get("OMLX_MTP_VERIFY_PROFILE") == "1"
+
+
+def _qwen4_profile_arm(bucket: str) -> None:
+    if not _qwen4_profile_enabled():
+        return
+    try:
+        from mlx_vlm.models.qwen4_exp import language as _q4_lang
+
+        _q4_lang.qwen4_profile_arm(bucket)
+    except Exception:
+        pass
+
+
+def _qwen4_profile_collect(stats: _MtpStats) -> None:
+    if not _qwen4_profile_enabled():
+        return
+    try:
+        from mlx_vlm.models.qwen4_exp import language as _q4_lang
+
+        sample = _q4_lang.qwen4_profile_read_reset()
+        stats.probe_indexer_ms += sample.get("backbone_indexer_ms", 0.0)
+        stats.probe_attn_ms += sample.get("backbone_attn_ms", 0.0)
+        stats.probe_gdn_ms += sample.get("backbone_gdn_ms", 0.0)
+        stats.probe_moe_ms += sample.get("backbone_moe_ms", 0.0)
+        # Fold the whole head window (attention + its GDN/MoE, if any) into
+        # one head counter for the finish-line probe block.
+        stats.probe_head_ms += sample.get("head_attn_ms", 0.0)
+        stats.probe_head_ms += sample.get("head_gdn_ms", 0.0)
+        stats.probe_head_ms += sample.get("head_moe_ms", 0.0)
+    except Exception:
+        pass
+
+
+def _qwen4_profile_disarm() -> None:
+    if not _qwen4_profile_enabled():
+        return
+    try:
+        from mlx_vlm.models.qwen4_exp import language as _q4_lang
+
+        _q4_lang.qwen4_profile_disarm()
+    except Exception:
+        pass
 
 
 @dataclass
@@ -2353,6 +2411,7 @@ def _chain_next_drafts(
         begin(state.mtp_cache, depth)
 
     n = committed.shape[0]
+    _qwen4_profile_arm("head")
     logits, head_hidden = model.mtp_forward(
         hidden_rows,
         committed.reshape(1, n),
@@ -2360,6 +2419,8 @@ def _chain_next_drafts(
         return_hidden=True,
         logits_keep=1,
     )
+    _qwen4_profile_collect(state.stats)
+    _qwen4_profile_disarm()
     state.hist_offset += int(n)
 
     draft_toks: List[Any] = []
@@ -2390,12 +2451,15 @@ def _chain_next_drafts(
         draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
         if j + 1 == depth:
             break
+        _qwen4_profile_arm("head")
         logits, head_hidden = model.mtp_forward(
             h,
             tok.reshape(1, 1),
             chain_cache,
             return_hidden=True,
         )
+        _qwen4_profile_collect(state.stats)
+        _qwen4_profile_disarm()
         h = head_hidden[:, -1:]
 
     _restore_snapshotable(procs, snap)
@@ -2833,10 +2897,15 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
     if stats.zero_cycles:
         depth_str += f" d0={stats.zero_cycles}"
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
+    probe_fmt = ""
+    if _qwen4_profile_enabled():
+        probe_fmt = (
+            " probe[idx=%.1fms attn=%.1fms gdn=%.1fms moe=%.1fms head=%.1fms]"
+        )
     logger.info(
         "MTP[%s] finish=%s tokens=%d cycles=%d tok/cycle=%.2f accept=%d/%d (%s)%s "
         "emits[init=%d,draft=%d,bonus=%d,verify=%d] "
-        "timing[backbone=%.1fms mtp=%.1fms sample=%.1fms cache=%.1fms]",
+        "timing[backbone=%.1fms mtp=%.1fms sample=%.1fms cache=%.1fms]" + probe_fmt,
         uid,
         finish_reason,
         total_emits,
@@ -2854,6 +2923,17 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
         stats.mtp_head_ms,
         stats.sample_ms,
         stats.cache_ops_ms,
+        *(
+            (
+                stats.probe_indexer_ms,
+                stats.probe_attn_ms,
+                stats.probe_gdn_ms,
+                stats.probe_moe_ms,
+                stats.probe_head_ms,
+            )
+            if _qwen4_profile_enabled()
+            else ()
+        ),
     )
 
 
@@ -2918,12 +2998,15 @@ def _run_verify_cycle_chain(gen_batch: Any, state: _MtpState) -> None:
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
+    _qwen4_profile_arm("backbone")
     logits, hidden, gdn_states = _call_backbone(
         gen_batch.model,
         inputs[None, :],
         gen_batch.prompt_cache,
         n_confirmed=1,
     )
+    _qwen4_profile_collect(state.stats)
+    _qwen4_profile_disarm()
     rows = logits[0]  # (k+1, vocab)
     row_snaps: List[Optional[Any]] = [None] * (k + 1)
     if procs is not None:

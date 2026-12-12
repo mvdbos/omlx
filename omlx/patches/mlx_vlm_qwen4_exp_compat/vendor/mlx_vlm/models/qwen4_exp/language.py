@@ -5,6 +5,7 @@ import math
 import mmap
 import os
 import struct
+import time
 import weakref
 from bisect import bisect_right
 from dataclasses import dataclass, replace
@@ -31,11 +32,55 @@ from .config import ModelConfig, TextConfig
 from .qsa_fast import (
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
+    contiguous_causal_gathered_qsa_verify,
     pool_completed_index_keys,
 )
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+
+# ---------------------------------------------------------------------------
+# PROBE-ONLY MTP verify-forward attribution (OMLX_MTP_VERIFY_PROFILE=1).
+# Per-request counters fed from the layer/attention call sites. Off by
+# default; never alters tensors, selections, or model output. NOT PR code.
+# ---------------------------------------------------------------------------
+_VERIFY_PROFILE_ON = os.environ.get("OMLX_MTP_VERIFY_PROFILE") == "1"
+_VERIFY_PROFILE = {
+    "backbone_indexer_ms": 0.0,
+    "backbone_attn_ms": 0.0,
+    "backbone_gdn_ms": 0.0,
+    "backbone_moe_ms": 0.0,
+    "head_attn_ms": 0.0,
+    "head_gdn_ms": 0.0,
+    "head_moe_ms": 0.0,
+}
+_VERIFY_PROFILE_BUCKET: str | None = None  # None=disarmed
+
+
+def qwen4_profile_arm(bucket: str) -> None:
+    global _VERIFY_PROFILE_BUCKET
+    if _VERIFY_PROFILE_ON:
+        _VERIFY_PROFILE_BUCKET = bucket
+
+
+def qwen4_profile_disarm() -> None:
+    global _VERIFY_PROFILE_BUCKET
+    _VERIFY_PROFILE_BUCKET = None
+
+
+def qwen4_profile_read_reset() -> dict[str, float]:
+    out = dict(_VERIFY_PROFILE)
+    for key in _VERIFY_PROFILE:
+        _VERIFY_PROFILE[key] = 0.0
+    return out
+
+
+def _profile_add(key: str, ms: float) -> None:
+    if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+        full = f"{_VERIFY_PROFILE_BUCKET}_{key}"
+        # Tolerant write: an unexpected bucket/key combination must never
+        # raise inside a live request (the probe must stay invisible).
+        _VERIFY_PROFILE[full] = _VERIFY_PROFILE.get(full, 0.0) + ms
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -1297,6 +1342,122 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         output = output.reshape(batch, length, -1)
         return self.o_proj(output * mx.sigmoid(gate))
 
+    def _sparse_verify_eligible(
+        self,
+        x: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+        position_embeddings: Optional[tuple[mx.array, mx.array]],
+        target_verify: bool,
+    ) -> bool:
+        """Gathered QSA for the target-verify forward, fail-closed.
+
+        Engages only with the explicit env gate, a strict batch-one text
+        float-KV verify shape, and a cache deep enough that sparse selection
+        is complete (offset >= token budget). Everything else keeps the
+        official dense-masked verify path.
+        """
+        if os.environ.get("OMLX_QSA_SPARSE_VERIFY") != "1":
+            return False
+        return bool(
+            target_verify
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and x.shape[1] >= 2
+            and type(cache) is QSAKVCache
+            and isinstance(cache.offset, int)
+            and cache.offset >= self.indexer.token_budget
+            and position_embeddings is None
+            and self._batch_one_text_position_ids(position_ids, x.shape[1])
+        )
+
+    def _sparse_verify_forward(
+        self,
+        x: mx.array,
+        cache: QSAKVCache,
+        position_ids: Optional[mx.array] = None,
+    ) -> mx.array:
+        """Replicate the parent verify forward with gathered QSA attention.
+
+        Projection, gate split, norms, RoPE, cache update, and o_proj follow
+        the parent ``Qwen3_5Attention.__call__`` verbatim; only the attention
+        itself is replaced by the gathered verify path.
+        """
+        batch, length, _ = x.shape
+        q_proj_output, keys, values = _target_verify_linears(
+            (self.q_proj, self.k_proj, self.v_proj), x, True
+        )
+        queries, gate = mx.split(
+            q_proj_output.reshape(batch, length, self.num_attention_heads, -1),
+            2,
+            axis=-1,
+        )
+        gate = gate.reshape(batch, length, -1)
+        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+        keys = self.k_norm(
+            keys.reshape(batch, length, self.num_key_value_heads, -1)
+        ).transpose(0, 2, 1, 3)
+        values = values.reshape(
+            batch, length, self.num_key_value_heads, -1
+        ).transpose(0, 2, 1, 3)
+
+        past_len = cache.offset
+        if position_ids is None:
+            text_position_ids = mx.arange(
+                past_len, past_len + length, dtype=mx.int32
+            )[None]
+            rotary_position_ids = mx.broadcast_to(
+                text_position_ids, (3, batch, length)
+            )
+        else:
+            text_position_ids = position_ids
+            rotary_position_ids = position_ids
+        queries, keys = self.rotary_emb.apply_rotary(
+            queries, keys, rotary_position_ids, unsqueeze_dim=1
+        )
+        keys, values = cache.update_and_fetch(keys, values)
+
+        projected = self.indexer.index_qk_proj(x).reshape(
+            batch,
+            length,
+            self.indexer.n_heads + self.indexer.kv_heads,
+            self.indexer.head_dim,
+        )
+        index_queries = self.indexer.q_layernorm(
+            projected[:, :, : self.indexer.n_heads]
+        ).transpose(0, 2, 1, 3)
+        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
+        raw_index_keys, full_position_ids = cache.update_indexer(
+            raw_index_keys, text_position_ids
+        )
+        pooled_index_keys = cache.pooled_indexer_keys(
+            self.indexer.compress_ratio,
+            self.indexer.k_layernorm,
+            self.indexer._apply_rope,
+            cache_tag=self.indexer,
+        )
+        index_queries = self.indexer._apply_rope(
+            index_queries, text_position_ids
+        ).transpose(0, 2, 1, 3)
+
+        output = contiguous_causal_gathered_qsa_verify(
+            queries,
+            keys,
+            values,
+            index_queries,
+            pooled_index_keys,
+            num_query_heads=self.num_attention_heads,
+            num_key_value_heads=self.num_key_value_heads,
+            head_dim=self.head_dim,
+            indexer_head_dim=self.indexer.head_dim,
+            compress_ratio=self.indexer.compress_ratio,
+            token_budget=self.indexer.token_budget,
+            q_offset=past_len,
+        )
+        output = output.reshape(batch, length, -1)
+        return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate), True)
+
     def __call__(
         self,
         x: mx.array,
@@ -1314,6 +1475,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_embeddings,
             target_verify,
         ):
+            if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+                _t = time.perf_counter()
+                out = self._gathered_text_decode(x, cache, position_ids)
+                mx.eval(out)
+                _profile_add("attn_ms", (time.perf_counter() - _t) * 1000.0)
+                return out
             return self._gathered_text_decode(x, cache, position_ids)
 
         if self._gathered_text_prefill_eligible(
@@ -1324,14 +1491,36 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_embeddings,
             target_verify,
         ):
+            if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+                _t = time.perf_counter()
+                out = self._gathered_text_prefill(x, cache, position_ids)
+                mx.eval(out)
+                _profile_add("attn_ms", (time.perf_counter() - _t) * 1000.0)
+                return out
             return self._gathered_text_prefill(x, cache, position_ids)
 
-        qsa_mask = self.indexer(
-            x,
-            cache,
-            position_ids,
-            target_verify=target_verify,
-        )
+        if self._sparse_verify_eligible(
+            x, mask, cache, position_ids, position_embeddings, target_verify
+        ):
+            return self._sparse_verify_forward(x, cache, position_ids)
+
+        if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+            _t = time.perf_counter()
+            qsa_mask = self.indexer(
+                x,
+                cache,
+                position_ids,
+                target_verify=target_verify,
+            )
+            mx.eval(qsa_mask)
+            _profile_add("indexer_ms", (time.perf_counter() - _t) * 1000.0)
+        else:
+            qsa_mask = self.indexer(
+                x,
+                cache,
+                position_ids,
+                target_verify=target_verify,
+            )
         if qsa_mask is not None:
             if mask is None or (isinstance(mask, str) and mask == "causal"):
                 mask = qsa_mask
@@ -1344,6 +1533,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             # The specialized left-padded decode path remains dense. It is
             # uncommon, and preserving its row-specific cache semantics is
             # preferable to applying an incorrectly aligned sparse mask.
+        if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+            _t = time.perf_counter()
+            out = super().__call__(
+                x,
+                mask=mask,
+                cache=cache,
+                position_ids=position_ids,
+                position_embeddings=position_embeddings,
+                target_verify=target_verify,
+            )
+            mx.eval(out)
+            _profile_add("attn_ms", (time.perf_counter() - _t) * 1000.0)
+            return out
         return super().__call__(
             x,
             mask=mask,
@@ -2311,13 +2513,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
         )
         if self.is_linear:
-            branch = self.linear_attn(
-                mixed,
-                mask=mask,
-                cache=cache,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-            )
+            if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+                _t = time.perf_counter()
+                branch = self.linear_attn(
+                    mixed,
+                    mask=mask,
+                    cache=cache,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                )
+                mx.eval(branch)
+                _profile_add("gdn_ms", (time.perf_counter() - _t) * 1000.0)
+            else:
+                branch = self.linear_attn(
+                    mixed,
+                    mask=mask,
+                    cache=cache,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                )
         else:
             branch = self.self_attn(
                 mixed,
@@ -2333,7 +2547,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hidden_states,
             target_verify=target_verify,
         )
-        branch = self.mlp(mixed, target_verify=target_verify)
+        if _VERIFY_PROFILE_ON and _VERIFY_PROFILE_BUCKET is not None:
+            _t = time.perf_counter()
+            branch = self.mlp(mixed, target_verify=target_verify)
+            mx.eval(branch)
+            _profile_add("moe_ms", (time.perf_counter() - _t) * 1000.0)
+        else:
+            branch = self.mlp(mixed, target_verify=target_verify)
         injection = branch[..., None, :] * injection_weights[..., None]
         return hyper_input + injection.reshape(*hyper_input.shape)
 

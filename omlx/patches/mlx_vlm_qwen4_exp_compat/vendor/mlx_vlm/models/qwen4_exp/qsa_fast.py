@@ -682,9 +682,161 @@ def contiguous_causal_gathered_qsa(
     return mx.concatenate(outputs, axis=1)
 
 
+def contiguous_causal_gathered_qsa_verify(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    index_queries: mx.array,
+    pooled_index_keys: mx.array,
+    *,
+    num_query_heads: int,
+    num_key_value_heads: int,
+    head_dim: int,
+    indexer_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+    q_offset: int,
+) -> mx.array:
+    """Gathered QSA attention for one target-verify forward (L rows).
+
+    ``queries``/``keys``/``values`` carry main-attention RoPE; ``keys`` and
+    ``values`` are the cache view AFTER ``update_and_fetch``, so row ``i`` of
+    the verify window attends causally over ``q_offset + i + 1`` cached keys.
+    ``index_queries`` is [B, L, H, D] (normalized, rotated). The caller has
+    already appended the current raw index keys, so ``pooled_index_keys``
+    covers at least ``(q_offset + L) // compress_ratio`` complete blocks.
+
+    Returns [B, L, num_query_heads, head_dim] in the query dtype. Selection
+    and attention are exact: the same top-k blocks the official indexer picks
+    for each row, chronological order restored, causal tail appended.
+    """
+    batch, query_tokens, _, _ = index_queries.shape
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != batch
+        or queries.shape[1] != num_query_heads
+        or queries.shape[2] != query_tokens
+        or keys.ndim != 4
+        or keys.shape[0] != batch
+        or keys.shape[1] != num_key_value_heads
+        or keys.shape[-1] != head_dim
+        or values.shape != keys.shape
+        or pooled_index_keys.shape[0] != batch
+        or pooled_index_keys.shape[-1] != indexer_head_dim
+    ):
+        raise ValueError("verify QSA input geometry mismatch")
+    if query_tokens < 1 or q_offset < 0:
+        raise ValueError("verify QSA requires a nonempty causal window")
+    if q_offset + query_tokens > keys.shape[2]:
+        raise ValueError("verify QSA window exceeds cached keys")
+
+    ratio = compress_ratio
+    block_budget = token_budget // ratio
+    max_blocks = pooled_index_keys.shape[1]
+
+    block_scores = _native_indexer_scores(
+        index_queries,
+        pooled_index_keys,
+        head_dim=indexer_head_dim,
+        compress_ratio=ratio,
+        mask_q_offset=q_offset,
+    )
+    if block_scores is None:
+        block_scores = _portable_indexer_scores(
+            index_queries, pooled_index_keys, indexer_head_dim
+        )
+        complete = (q_offset + mx.arange(query_tokens) + 1) // ratio
+        valid_blocks = (
+            mx.arange(max_blocks)[None, None, :] < complete[None, :, None]
+        )
+        block_scores = mx.where(
+            valid_blocks,
+            block_scores,
+            mx.finfo(block_scores.dtype).min,
+        )
+
+    ranked = _native_topk_indices(block_scores, block_budget)
+    if ranked is None:
+        ranked = mx.argpartition(
+            block_scores,
+            kth=-block_budget,
+            axis=-1,
+        )[..., -block_budget:].astype(mx.int32)
+    # Chronological order, exactly like the prefill/decode gathered paths.
+    ranked = mx.sort(ranked, axis=-1)
+
+    native_output = _native_sparse_gqa_attention(
+        queries,
+        keys,
+        values,
+        ranked,
+        q_offset=q_offset,
+    )
+    if native_output is not None:
+        return native_output
+
+    # Portable fallback: per-row gather + grouped FP32 attention with explicit
+    # validity masks. Only reached when the native extension is unavailable.
+    groups = num_query_heads // num_key_value_heads
+    key_rows = keys.transpose(0, 2, 1, 3)
+    value_rows = values.transpose(0, 2, 1, 3)
+    outputs: list[mx.array] = []
+    for i in range(query_tokens):
+        complete_i = (q_offset + i + 1) // ratio
+        sel_count = int(min(complete_i, block_budget))
+        sel_count = max(sel_count, 0)
+        width = block_budget * ratio
+        if sel_count:
+            selected = (
+                ranked[:, i, :sel_count, None] * ratio
+                + mx.arange(ratio, dtype=mx.int32)
+            ).reshape(1, 1, sel_count * ratio)
+            valid = mx.ones((1, 1, sel_count * ratio), dtype=mx.bool_)
+        else:
+            selected = mx.zeros((1, 1, 0), dtype=mx.int32)
+            valid = mx.zeros((1, 1, 0), dtype=mx.bool_)
+        pad = width - selected.shape[-1]
+        if pad > 0:
+            selected = mx.concatenate(
+                [selected, mx.zeros((1, 1, pad), dtype=mx.int32)], axis=-1
+            )
+            valid = mx.concatenate(
+                [valid, mx.zeros((1, 1, pad), dtype=mx.bool_)], axis=-1
+            )
+        tail_start = complete_i * ratio
+        tail = mx.arange(tail_start, q_offset + i + 1, dtype=mx.int32)
+        tail_valid = mx.ones(tail.shape, dtype=mx.bool_)
+        if tail.shape[0] > 0:
+            selected = mx.concatenate([selected, tail[None, None]], axis=-1)
+            valid = mx.concatenate([valid, tail_valid[None, None]], axis=-1)
+        safe = mx.where(valid, selected, mx.zeros_like(selected))
+        gathered_k = _batch_gather_tokens(key_rows, safe).transpose(0, 1, 3, 2, 4)
+        gathered_v = _batch_gather_tokens(value_rows, safe).transpose(0, 1, 3, 2, 4)
+        row_queries = queries[:, :, i : i + 1].transpose(0, 2, 1, 3)
+        grouped_queries = row_queries.reshape(
+            batch, 1, num_key_value_heads, groups, head_dim
+        )
+        scores = (
+            grouped_queries.astype(mx.float32)
+            @ gathered_k.astype(mx.float32).swapaxes(-1, -2)
+        ) / math.sqrt(head_dim)
+        scores = mx.where(
+            valid[:, :, None, None, :],
+            scores,
+            mx.finfo(scores.dtype).min,
+        )
+        probabilities = mx.softmax(scores, axis=-1).astype(queries.dtype)
+        output = probabilities @ gathered_v
+        outputs.append(
+            output.reshape(batch, 1, num_query_heads, head_dim)
+        )
+    return mx.concatenate(outputs, axis=1)
+
+
 __all__ = [
     "contiguous_causal_gathered_qsa",
     "contiguous_causal_gathered_qsa_decode",
+    "contiguous_causal_gathered_qsa_verify",
     "contiguous_causal_query_chunk",
     "pool_completed_index_keys",
 ]
